@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
 import threading
+import time
 import uuid
 from concurrent.futures import Future
 from pathlib import Path
@@ -46,6 +48,34 @@ class _SignalBus(QObject):
     error_message = pyqtSignal(str, str)
 
 
+class _SpeedTracker:
+    """Computes rolling bytes/sec from cumulative byte counts."""
+
+    def __init__(self) -> None:
+        self._state: dict[str, tuple[float, float, int, int]] = {}
+
+    def update(self, task_id: str, done_bytes: int) -> int:
+        now = time.monotonic()
+        entry = self._state.get(task_id)
+        if entry is None:
+            self._state[task_id] = (now, now, done_bytes, 0)
+            return 0
+        start_ts, last_ts, last_bytes, prev_bps = entry
+        dt = now - last_ts
+        if dt >= 0.25:
+            delta = max(0, done_bytes - last_bytes)
+            instant = int(delta / dt)
+            bps = instant if prev_bps == 0 else int(0.6 * instant + 0.4 * prev_bps)
+            self._state[task_id] = (start_ts, now, done_bytes, bps)
+            return bps
+        if prev_bps == 0 and done_bytes > 0 and (now - start_ts) >= 0.05:
+            return int(done_bytes / (now - start_ts))
+        return prev_bps
+
+    def clear(self, task_id: str) -> None:
+        self._state.pop(task_id, None)
+
+
 class AsyncBackend:
     """Runs aiohttp server, UDP discovery, and aria2c RPC on a background asyncio thread."""
 
@@ -54,7 +84,10 @@ class AsyncBackend:
         self.bus = bus
         self.loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._serve_rows: dict[str, TransferRow] = {}
         self._upload_rows: dict[str, TransferRow] = {}
+        self._incoming_upload_rows: dict[str, TransferRow] = {}
+        self._speed_tracker = _SpeedTracker()
         self.aria2_ready = False
 
         self.aria2 = Aria2Manager(
@@ -72,6 +105,8 @@ class AsyncBackend:
             require_offer_token=not config.allow_lan_offers,
             on_offer=self._handle_incoming_offer,
             on_upload_complete=self._handle_upload_complete,
+            on_serve_progress=self._handle_serve_progress,
+            on_upload_progress=self._handle_upload_progress,
         )
         self.discovery = LanDiscoveryService(
             device_id=config.device_id,
@@ -128,6 +163,64 @@ class AsyncBackend:
     async def _handle_upload_complete(self, dest: Path, sha256: str, size: int) -> None:
         self.bus.status_message.emit(f"Received push upload: {dest.name} ({size} bytes)")
 
+    def _handle_serve_progress(
+        self,
+        transfer_id: str,
+        file_index: int,
+        name: str,
+        sent_bytes: int,
+        total_bytes: int,
+        active_conns: int,
+        done: bool,
+    ) -> None:
+        row_id = f"serve_{transfer_id}_{file_index}"
+        if done:
+            self._speed_tracker.clear(row_id)
+            speed_bps = 0
+            status = "complete"
+        else:
+            speed_bps = self._speed_tracker.update(row_id, sent_bytes)
+            status = "sending" if (sent_bytes > 0 or active_conns > 0) else "waiting"
+        self._serve_rows[row_id] = TransferRow(
+            task_id=row_id,
+            kind="send",
+            name=name,
+            status=status,
+            total_bytes=total_bytes,
+            done_bytes=sent_bytes,
+            speed_bps=speed_bps,
+            connections=active_conns,
+        )
+
+    def _handle_upload_progress(
+        self,
+        upload_id: str,
+        filename: str,
+        received_bytes: int,
+        total_bytes: int,
+        done: bool,
+    ) -> None:
+        row_id = f"in_{upload_id}"
+        if done:
+            self._speed_tracker.clear(row_id)
+            speed_bps = 0
+            status = "complete"
+            conns = 0
+        else:
+            speed_bps = self._speed_tracker.update(row_id, received_bytes)
+            status = "receiving"
+            conns = 1
+        self._incoming_upload_rows[row_id] = TransferRow(
+            task_id=row_id,
+            kind="receive",
+            name=filename,
+            status=status,
+            total_bytes=total_bytes,
+            done_bytes=received_bytes,
+            speed_bps=speed_bps,
+            connections=conns,
+        )
+
     async def _handle_incoming_offer(self, manifest: dict[str, Any]) -> bool:
         if not self.aria2_ready:
             self.bus.error_message.emit(
@@ -180,8 +273,34 @@ class AsyncBackend:
                     )
             except Exception:
                 pass
+        rows.extend(self._serve_rows.values())
         rows.extend(self._upload_rows.values())
+        rows.extend(self._incoming_upload_rows.values())
         self.bus.rows_updated.emit(rows)
+
+    async def remove_transfer(self, task_id: str) -> None:
+        removed = False
+        for store in (self._serve_rows, self._upload_rows, self._incoming_upload_rows):
+            if task_id in store:
+                del store[task_id]
+                self._speed_tracker.clear(task_id)
+                removed = True
+        if not removed and self.aria2_ready:
+            await self.aria2.remove(task_id)
+        await self.refresh_transfers()
+
+    async def clear_completed(self) -> None:
+        for store in (self._serve_rows, self._upload_rows, self._incoming_upload_rows):
+            done_ids = [tid for tid, r in store.items() if r.status in ("complete", "error")]
+            for tid in done_ids:
+                del store[tid]
+                self._speed_tracker.clear(tid)
+        if self.aria2_ready:
+            try:
+                await self.aria2.call("aria2.purgeDownloadResult")
+            except Exception:
+                pass
+        await self.refresh_transfers()
 
     async def add_url_download(self, url: str, chunks: int) -> None:
         if not self.aria2_ready:
@@ -194,33 +313,83 @@ class AsyncBackend:
         self.bus.status_message.emit(f"Added download {gid} ({chunks} chunks)")
 
     async def send_offer_to_peer(self, peer: DiscoveredPeer, file_paths: list[Path]) -> None:
-        staged = self.http_server.stage_files(file_paths)
-        lan_ip = get_local_lan_ip()
-        manifest = {
-            "transfer_id": staged.transfer_id,
-            "sender_id": self.config.device_id,
-            "sender_name": self.config.device_name,
-            "sender_host": lan_ip,
-            "sender_port": self.http_server.port,
-            "download_token": self.config.pairing_token,
-            "files": [
-                {
-                    "index": f.index,
-                    "name": f.name,
-                    "size": f.size,
-                    "sha256": f.sha256,
-                }
-                for f in staged.files
-            ],
-        }
-        headers = {"X-Aria-Token": peer.token} if peer.token else {}
-        url = f"http://{peer.host}:{peer.port}/api/v1/offer"
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-            async with session.post(url, json=manifest, headers=headers) as resp:
-                if resp.status >= 400:
-                    text = await resp.text()
-                    raise RuntimeError(f"Peer rejected offer ({resp.status}): {text}")
-        self.bus.status_message.emit(f"Sent offer for {len(file_paths)} file(s) to {peer.name}")
+        transfer_id = secrets.token_hex(8)
+        row_ids: list[str] = []
+        for idx, raw_path in enumerate(file_paths):
+            p = Path(raw_path).resolve()
+            row_id = f"serve_{transfer_id}_{idx}"
+            row_ids.append(row_id)
+            size = p.stat().st_size if p.is_file() else 0
+            self._serve_rows[row_id] = TransferRow(
+                task_id=row_id,
+                kind="send",
+                name=p.name,
+                status="hashing",
+                total_bytes=size,
+                done_bytes=0,
+                speed_bps=0,
+                connections=0,
+            )
+        await self.refresh_transfers()
+
+        try:
+            staged = await self.http_server.stage_files_async(file_paths, transfer_id=transfer_id)
+            for f in staged.files:
+                row_id = f"serve_{transfer_id}_{f.index}"
+                self._serve_rows[row_id] = TransferRow(
+                    task_id=row_id,
+                    kind="send",
+                    name=f.name,
+                    status="waiting",
+                    total_bytes=f.size,
+                    done_bytes=0,
+                    speed_bps=0,
+                    connections=0,
+                )
+            await self.refresh_transfers()
+
+            lan_ip = get_local_lan_ip()
+            manifest = {
+                "transfer_id": staged.transfer_id,
+                "sender_id": self.config.device_id,
+                "sender_name": self.config.device_name,
+                "sender_host": lan_ip,
+                "sender_port": self.http_server.port,
+                "download_token": self.config.pairing_token,
+                "files": [
+                    {
+                        "index": f.index,
+                        "name": f.name,
+                        "size": f.size,
+                        "sha256": f.sha256,
+                    }
+                    for f in staged.files
+                ],
+            }
+            headers = {"X-Aria-Token": peer.token} if peer.token else {}
+            url = f"http://{peer.host}:{peer.port}/api/v1/offer"
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+                async with session.post(url, json=manifest, headers=headers) as resp:
+                    if resp.status >= 400:
+                        text = await resp.text()
+                        raise RuntimeError(f"Peer rejected offer ({resp.status}): {text}")
+            self.bus.status_message.emit(f"Sent offer for {len(file_paths)} file(s) to {peer.name}")
+        except Exception:
+            for row_id in row_ids:
+                existing = self._serve_rows.get(row_id)
+                if existing is not None:
+                    self._serve_rows[row_id] = TransferRow(
+                        task_id=existing.task_id,
+                        kind=existing.kind,
+                        name=existing.name,
+                        status="error",
+                        total_bytes=existing.total_bytes,
+                        done_bytes=existing.done_bytes,
+                        speed_bps=0,
+                        connections=0,
+                    )
+            await self.refresh_transfers()
+            raise
 
     async def push_upload_to_peer(self, peer: DiscoveredPeer, file_paths: list[Path]) -> None:
         if not peer.token:
@@ -234,14 +403,16 @@ class AsyncBackend:
                 task_id=task_id,
                 kind="upload",
                 name=path.name,
-                status="uploading",
+                status="hashing",
                 total_bytes=total_size,
                 done_bytes=0,
                 speed_bps=0,
                 connections=chunks,
             )
+            await self.refresh_transfers()
 
             def _progress(sent: int, total: int, workers: int, tid: str = task_id, fname: str = path.name) -> None:
+                speed_bps = self._speed_tracker.update(tid, sent)
                 self._upload_rows[tid] = TransferRow(
                     task_id=tid,
                     kind="upload",
@@ -249,7 +420,7 @@ class AsyncBackend:
                     status="uploading",
                     total_bytes=total,
                     done_bytes=sent,
-                    speed_bps=0,
+                    speed_bps=speed_bps,
                     connections=workers,
                 )
 
@@ -261,6 +432,7 @@ class AsyncBackend:
                     parallel_chunks=chunks,
                     on_progress=_progress,
                 )
+                self._speed_tracker.clear(task_id)
                 self._upload_rows[task_id] = TransferRow(
                     task_id=task_id,
                     kind="upload",
@@ -273,13 +445,15 @@ class AsyncBackend:
                 )
                 self.bus.status_message.emit(f"Push upload finished: {path.name} -> {peer.name}")
             except Exception as exc:
+                self._speed_tracker.clear(task_id)
+                prev_done = self._upload_rows[task_id].done_bytes if task_id in self._upload_rows else 0
                 self._upload_rows[task_id] = TransferRow(
                     task_id=task_id,
                     kind="upload",
                     name=path.name,
                     status="error",
                     total_bytes=total_size,
-                    done_bytes=0,
+                    done_bytes=prev_done,
                     speed_bps=0,
                     connections=0,
                 )
@@ -377,7 +551,8 @@ class MainWindow(QMainWindow):
 
         self.transfer_table.pause_requested.connect(lambda gid: self.backend.submit(self.backend.aria2.pause(gid)))
         self.transfer_table.resume_requested.connect(lambda gid: self.backend.submit(self.backend.aria2.unpause(gid)))
-        self.transfer_table.cancel_requested.connect(lambda gid: self.backend.submit(self.backend.aria2.remove(gid)))
+        self.transfer_table.cancel_requested.connect(lambda tid: self.backend.submit(self.backend.remove_transfer(tid)))
+        self.transfer_table.clear_completed_requested.connect(lambda: self.backend.submit(self.backend.clear_completed()))
 
     def _start_url_download(self) -> None:
         url = self.url_input.text().strip()

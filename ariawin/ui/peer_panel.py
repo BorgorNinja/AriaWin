@@ -28,10 +28,12 @@ class PeerPanel(QGroupBox):
         self._peers: list[DiscoveredPeer] = []
 
         layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+        layout.setContentsMargins(10, 12, 10, 10)
 
         hint = QLabel("Devices on the same Wi-Fi/LAN appear automatically every 2s.")
         hint.setWordWrap(True)
-        hint.setStyleSheet("color: #94a3b8; font-weight: 400;")
+        hint.setStyleSheet("color: #94a3b8; font-weight: 400; padding-bottom: 2px;")
         layout.addWidget(hint)
 
         self.peer_list = QListWidget()

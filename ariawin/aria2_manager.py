@@ -158,6 +158,11 @@ class Aria2Manager:
             f"--split={splits}",
             "--file-allocation=none",
             "--auto-file-renaming=true",
+            "--disk-cache=64M",
+            "--socket-recv-buffer-size=2M",
+            "--stream-piece-selector=inorder",
+            "--enable-http-keep-alive=true",
+            "--summary-interval=0",
             "--quiet=true",
         ]
         creationflags = 0

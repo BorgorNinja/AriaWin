@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import math
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import AsyncIterator, Callable
 
 import aiohttp
 
 from ariawin.http_server import compute_sha256
+
+DEFAULT_MAX_CHUNK_BYTES = 8 * 1024 * 1024
+STREAM_SLICE_BYTES = 256 * 1024
 
 ProgressCallback = Callable[[int, int, int], None]
 
@@ -22,13 +26,19 @@ class ChunkPlanItem:
     size: int
 
 
-def build_chunk_plan(file_size: int, parallel_chunks: int = 8) -> tuple[int, list[ChunkPlanItem]]:
-    """Split file_size into at least 1 and up to parallel_chunks byte slices."""
+def build_chunk_plan(
+    file_size: int,
+    parallel_chunks: int = 8,
+    max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
+) -> tuple[int, list[ChunkPlanItem]]:
+    """Split file_size into bounded slices capped by max_chunk_bytes."""
     n = max(1, min(16, int(parallel_chunks)))
     if file_size == 0:
         return 1, [ChunkPlanItem(index=0, offset=0, size=0)]
 
     chunk_size = max(1, math.ceil(file_size / n))
+    if max_chunk_bytes > 0:
+        chunk_size = min(chunk_size, int(max_chunk_bytes))
     items: list[ChunkPlanItem] = []
     offset = 0
     idx = 0
@@ -67,7 +77,7 @@ class ChunkUploader:
 
         n_chunks = max(1, min(16, int(parallel_chunks or self.parallel_chunks)))
         total_size = path.stat().st_size
-        sha256 = compute_sha256(path)
+        sha256 = await asyncio.to_thread(compute_sha256, path)
         chunk_size, plan = build_chunk_plan(total_size, parallel_chunks=n_chunks)
 
         base = base_url.rstrip("/")
@@ -89,46 +99,72 @@ class ChunkUploader:
 
             bytes_sent = 0
             active_workers = 0
+            last_report = 0.0
             progress_lock = asyncio.Lock()
             sem = asyncio.Semaphore(n_chunks)
 
+            async def _report_bytes(delta: int, force: bool = False) -> None:
+                nonlocal bytes_sent, last_report
+                async with progress_lock:
+                    bytes_sent = max(0, bytes_sent + delta)
+                    if on_progress is not None:
+                        now = time.monotonic()
+                        if force or (now - last_report >= 0.15) or bytes_sent >= total_size:
+                            last_report = now
+                            clamped = min(bytes_sent, total_size) if total_size > 0 else 0
+                            on_progress(clamped, total_size, active_workers)
+
             async def _upload_one(item: ChunkPlanItem) -> None:
-                nonlocal bytes_sent, active_workers
+                nonlocal active_workers
                 async with sem:
                     active_workers += 1
                     try:
-                        with path.open("rb") as fh:
-                            fh.seek(item.offset)
-                            chunk_bytes = fh.read(item.size)
-
                         put_headers = {
                             **headers,
                             "X-Chunk-Offset": str(item.offset),
                             "Content-Type": "application/octet-stream",
+                            "Content-Length": str(item.size),
                         }
                         url = f"{base}/api/v1/upload/{upload_id}/chunk/{item.index}"
                         last_exc: Exception | None = None
                         for attempt in range(self.max_retries):
+                            attempt_sent = 0
+
+                            async def _chunk_stream() -> AsyncIterator[bytes]:
+                                nonlocal attempt_sent
+                                if item.size == 0:
+                                    return
+                                with path.open("rb") as fh:
+                                    await asyncio.to_thread(fh.seek, item.offset)
+                                    remaining = item.size
+                                    while remaining > 0:
+                                        to_read = min(STREAM_SLICE_BYTES, remaining)
+                                        block = await asyncio.to_thread(fh.read, to_read)
+                                        if not block:
+                                            break
+                                        remaining -= len(block)
+                                        attempt_sent += len(block)
+                                        await _report_bytes(len(block), force=False)
+                                        yield block
+
                             try:
-                                async with session.put(url, data=chunk_bytes, headers=put_headers) as r:
+                                async with session.put(url, data=_chunk_stream(), headers=put_headers) as r:
                                     r.raise_for_status()
                                 break
                             except Exception as exc:
                                 last_exc = exc
+                                if attempt_sent > 0:
+                                    await _report_bytes(-attempt_sent, force=False)
                                 if attempt + 1 < self.max_retries:
                                     await asyncio.sleep(0.2 * (2**attempt))
                         else:
                             assert last_exc is not None
                             raise last_exc
-
-                        async with progress_lock:
-                            bytes_sent += len(chunk_bytes)
-                            if on_progress is not None:
-                                on_progress(bytes_sent, total_size, active_workers)
                     finally:
                         active_workers -= 1
 
             await asyncio.gather(*(_upload_one(item) for item in plan))
+            await _report_bytes(0, force=True)
 
             async with session.post(f"{base}/api/v1/upload/{upload_id}/complete", headers=headers) as resp:
                 resp.raise_for_status()

@@ -90,6 +90,28 @@ QListWidget::item:selected, QTableWidget::item:selected {
     background-color: #16324a;
     color: #f8fafc;
 }
+QProgressBar {
+    background-color: #0b1017;
+    border: 1px solid #263140;
+    border-radius: 5px;
+    color: #f8fafc;
+    font-size: 11px;
+    font-weight: 600;
+    min-height: 20px;
+    max-height: 22px;
+    text-align: center;
+}
+QProgressBar::chunk {
+    background-color: #0284c7;
+    border-radius: 4px;
+}
+QProgressBar[transferKind="upload"]::chunk,
+QProgressBar[transferKind="send"]::chunk {
+    background-color: #10b981;
+}
+QProgressBar[transferKind="receive"]::chunk {
+    background-color: #0ea5e9;
+}
 QStatusBar {
     background-color: #0b1017;
     border-top: 1px solid #222c3a;

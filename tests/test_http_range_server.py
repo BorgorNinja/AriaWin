@@ -34,10 +34,16 @@ async def test_http_range_server_206_and_sha256(tmp_path: Path) -> None:
     src_file.write_bytes(payload)
 
     received_offers: list[dict] = []
+    serve_events: list[tuple[str, int, str, int, int, int, bool]] = []
 
     async def on_offer(manifest: dict) -> bool:
         received_offers.append(manifest)
         return True
+
+    def on_serve_progress(
+        tid: str, idx: int, name: str, sent: int, total: int, conns: int, done: bool
+    ) -> None:
+        serve_events.append((tid, idx, name, sent, total, conns, done))
 
     token = "0123456789abcdef0123456789abcdef"
     server = AriaHttpServer(
@@ -48,8 +54,9 @@ async def test_http_range_server_206_and_sha256(tmp_path: Path) -> None:
         port=0,
         require_offer_token=True,
         on_offer=on_offer,
+        on_serve_progress=on_serve_progress,
     )
-    staged = server.stage_files([src_file], transfer_id="tx123")
+    staged = await server.stage_files_async([src_file], transfer_id="tx123")
     port = await server.start(host="127.0.0.1")
     base = f"http://127.0.0.1:{port}"
 
@@ -93,6 +100,11 @@ async def test_http_range_server_206_and_sha256(tmp_path: Path) -> None:
                 offset = end + 1
 
             assert hashlib.sha256(bytes(reassembled)).hexdigest() == expected_sha
+            assert len(serve_events) >= 2
+            assert serve_events[-1][0] == "tx123"
+            assert serve_events[-1][3] == len(payload)
+            assert serve_events[-1][4] == len(payload)
+            assert serve_events[-1][6] is True
 
             # Suffix range
             async with session.get(

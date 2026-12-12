@@ -33,7 +33,7 @@ jobs:
           pip install pyinstaller>=6.6.0
 
       - name: Run unit and protocol tests
-        run: pytest -v
+        run: python -m pytest -v
 
       - name: Fetch Windows aria2c.exe
         shell: pwsh

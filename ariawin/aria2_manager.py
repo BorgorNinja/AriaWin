@@ -39,9 +39,16 @@ class Aria2TaskStatus:
 def find_aria2_binary() -> str | None:
     """Locate aria2c executable in bundled app dir, local bin/, or PATH."""
     candidates: list[Path] = []
-    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        meipass = Path(getattr(sys, "_MEIPASS"))
-        candidates.extend([meipass / "bin" / "aria2c.exe", meipass / "aria2c.exe"])
+    if getattr(sys, "frozen", False):
+        if hasattr(sys, "_MEIPASS"):
+            meipass = Path(getattr(sys, "_MEIPASS"))
+            candidates.extend([meipass / "bin" / "aria2c.exe", meipass / "aria2c.exe"])
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.extend([
+            exe_dir / "bin" / "aria2c.exe",
+            exe_dir / "_internal" / "bin" / "aria2c.exe",
+            exe_dir / "aria2c.exe",
+        ])
 
     repo_root = Path(__file__).resolve().parent.parent
     candidates.extend([

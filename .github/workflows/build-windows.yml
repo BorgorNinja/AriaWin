@@ -1,4 +1,4 @@
-name: Build AriaWin Windows EXE
+name: Build AriaWin Windows Installer
 
 on:
   push:
@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Test & Package AriaWin.exe
+    name: Test & Package AriaWin Installer
     runs-on: windows-latest
 
     steps:
@@ -39,32 +39,88 @@ jobs:
         shell: pwsh
         run: ./scripts/fetch_aria2.ps1
 
-      - name: Package AriaWin.exe with PyInstaller
+      - name: Package AriaWin (--onedir and portable --onefile)
         shell: pwsh
         run: |
+          pyinstaller --noconfirm --clean --onedir --windowed `
+            --name AriaWin `
+            --icon assets/ariawin.ico `
+            --add-data "bin/aria2c.exe;bin" `
+            --add-data "assets/ariawin.ico;assets" `
+            ariawin/main.py
+          if ($LASTEXITCODE -ne 0) { throw "PyInstaller --onedir failed" }
+
           pyinstaller --noconfirm --clean --onefile --windowed `
             --name AriaWin `
+            --icon assets/ariawin.ico `
             --add-data "bin/aria2c.exe;bin" `
+            --add-data "assets/ariawin.ico;assets" `
+            --distpath dist-portable `
+            --workpath build-portable `
             ariawin/main.py
+          if ($LASTEXITCODE -ne 0) { throw "PyInstaller --onefile failed" }
 
-      - name: Verify AriaWin.exe output
+      - name: Compile AriaWin-Setup.exe with Inno Setup
         shell: pwsh
         run: |
-          if (-not (Test-Path "dist/AriaWin.exe")) {
-            throw "dist/AriaWin.exe not produced"
-          }
-          Get-Item "dist/AriaWin.exe" | Select-Object Name, Length
+          $isccCandidates = @(
+            (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) }
 
-      - name: Upload AriaWin.exe artifact
+          if (-not $isccCandidates) {
+            choco install innosetup -y
+            $isccCandidates = @(
+              (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { $_ -and (Test-Path $_) }
+          }
+
+          $iscc = $isccCandidates | Select-Object -First 1
+          if (-not $iscc) {
+            throw "ISCC.exe not found"
+          }
+
+          $version = python -c "from ariawin import __version__; print(__version__)"
+          & $iscc "/DMyAppVersion=$version" installer/AriaWin.iss
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC.exe failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Verify AriaWin installer and portable EXE
+        shell: pwsh
+        run: |
+          $setup = Get-Item "dist/AriaWin-Setup.exe" -ErrorAction SilentlyContinue
+          $portable = Get-Item "dist-portable/AriaWin.exe" -ErrorAction SilentlyContinue
+          if (-not $setup -or $setup.Length -le 0) {
+            throw "dist/AriaWin-Setup.exe missing or empty"
+          }
+          if (-not $portable -or $portable.Length -le 0) {
+            throw "dist-portable/AriaWin.exe missing or empty"
+          }
+          $setup, $portable | Select-Object Name, Length
+
+      - name: Upload AriaWin-Setup.exe artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AriaWin-exe
-          path: dist/AriaWin.exe
+          name: AriaWin-Setup-exe
+          path: dist/AriaWin-Setup.exe
           retention-days: 14
 
-      - name: Attach AriaWin.exe to GitHub Release on Tag
+      - name: Upload portable AriaWin.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AriaWin-portable-exe
+          path: dist-portable/AriaWin.exe
+          retention-days: 14
+
+      - name: Attach installer and portable EXE to GitHub Release on Tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/AriaWin.exe
+          files: |
+            dist/AriaWin-Setup.exe
+            dist-portable/AriaWin.exe
           generate_release_notes: true

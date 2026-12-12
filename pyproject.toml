@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ariawin"
-version = "1.0.1"
+version = "1.0.2"
 description = "Windows GUI wrapper for aria2 with IDM-style chunked LAN transfers and QR pairing"
 readme = "README.md"
 requires-python = ">=3.11"

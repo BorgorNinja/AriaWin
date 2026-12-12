@@ -1,0 +1,70 @@
+name: Build AriaWin Windows EXE
+
+on:
+  push:
+    branches: [ "main" ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Test & Package AriaWin.exe
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller>=6.6.0
+
+      - name: Run unit and protocol tests
+        run: pytest -v
+
+      - name: Fetch Windows aria2c.exe
+        shell: pwsh
+        run: ./scripts/fetch_aria2.ps1
+
+      - name: Package AriaWin.exe with PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --onefile --windowed `
+            --name AriaWin `
+            --add-data "bin/aria2c.exe;bin" `
+            ariawin/main.py
+
+      - name: Verify AriaWin.exe output
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist/AriaWin.exe")) {
+            throw "dist/AriaWin.exe not produced"
+          }
+          Get-Item "dist/AriaWin.exe" | Select-Object Name, Length
+
+      - name: Upload AriaWin.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AriaWin-exe
+          path: dist/AriaWin.exe
+          retention-days: 14
+
+      - name: Attach AriaWin.exe to GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/AriaWin.exe
+          generate_release_notes: true

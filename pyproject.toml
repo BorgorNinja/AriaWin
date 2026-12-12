@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ariawin"
+version = "1.0.0"
+description = "Windows GUI wrapper for aria2 with IDM-style chunked LAN transfers and QR pairing"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp>=3.9.5,<4.0",
+    "PyQt6>=6.7.0,<7.0",
+    "qrcode[pil]>=7.4.2,<9.0",
+    "Pillow>=10.3.0,<12.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0,<9.0",
+    "pytest-asyncio>=0.23.0,<1.0",
+    "pyinstaller>=6.6.0",
+]
+
+[project.gui-scripts]
+ariawin = "ariawin.main:main"
+
+[tool.setuptools.packages.find]
+include = ["ariawin*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

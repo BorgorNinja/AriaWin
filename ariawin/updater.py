@@ -117,9 +117,11 @@ def download_installer(
             f"Installer size mismatch: expected {release.installer_size} bytes, got {written}"
         )
     with partial.open("rb") as check:
-        if check.read(2) != b"MZ":
-            partial.unlink(missing_ok=True)
-            raise OSError("Downloaded file is not a Windows executable")
+        header = check.read(2)
+    if header != b"MZ":
+        # Delete only after the handle is closed; Windows refuses to unlink an open file.
+        partial.unlink(missing_ok=True)
+        raise OSError("Downloaded file is not a Windows executable")
 
     partial.replace(target)
     return target

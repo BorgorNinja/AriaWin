@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+import tempfile
 import threading
 import time
 import uuid
@@ -29,6 +30,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from ariawin import __version__
 from ariawin.aria2_manager import Aria2Manager
 from ariawin.chunk_uploader import ChunkUploader
 from ariawin.config import AppConfig
@@ -39,6 +41,14 @@ from ariawin.ui.peer_panel import PeerPanel
 from ariawin.ui.qr_dialog import PairUriDialog, ShowQrDialog
 from ariawin.ui.settings_dialog import SettingsDialog
 from ariawin.ui.transfer_table import TransferRow, TransferTable
+from ariawin.updater import (
+    ReleaseInfo,
+    download_installer,
+    fetch_latest_release,
+    is_frozen,
+    is_update_available,
+    launch_installer,
+)
 
 
 class _SignalBus(QObject):
@@ -470,22 +480,36 @@ class AsyncBackend:
         self.uploader.parallel_chunks = cfg.normalized_chunks()
 
 
+class _UpdateBus(QObject):
+    check_done = pyqtSignal(object, bool)
+    check_failed = pyqtSignal(str, bool)
+    download_progress = pyqtSignal(int, int)
+    download_done = pyqtSignal(str)
+    download_failed = pyqtSignal(str)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, config: AppConfig | None = None) -> None:
         super().__init__()
         self.config = config or AppConfig.load()
         self.bus = _SignalBus()
         self.backend = AsyncBackend(self.config, self.bus)
+        self._update_bus = _UpdateBus()
+        self._update_busy = False
 
         self.setWindowTitle(f"AriaWin - {self.config.device_name}")
         self.resize(1040, 660)
         self._build_ui()
         self._connect_signals()
+        self._connect_update_signals()
 
         self.backend.start()
         self._refresh_timer = QTimer(self)
         self._refresh_timer.timeout.connect(lambda: self.backend.submit(self.backend.refresh_transfers()))
         self._refresh_timer.start(500)
+
+        if is_frozen():
+            QTimer.singleShot(3000, lambda: self._check_for_updates(manual=False))
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -501,6 +525,10 @@ class MainWindow(QMainWindow):
             f"<b>AriaWin</b>  |  Device: {self.config.device_name}  |  LAN IP: {lan_ip}:{self.config.http_port}"
         )
         header.addWidget(self.header_label, stretch=1)
+
+        self.btn_update = QPushButton("Check for Updates")
+        self.btn_update.clicked.connect(lambda: self._check_for_updates(manual=True))
+        header.addWidget(self.btn_update)
 
         self.btn_settings = QPushButton("Settings")
         self.btn_settings.clicked.connect(self._open_settings)
@@ -615,6 +643,114 @@ class MainWindow(QMainWindow):
                 f"<b>AriaWin</b>  |  Device: {self.config.device_name}  |  LAN IP: {lan_ip}:{self.backend.http_server.port}"
             )
             self.status_bar.showMessage("Settings saved")
+
+    def _connect_update_signals(self) -> None:
+        bus = self._update_bus
+        bus.check_done.connect(self._on_check_done)
+        bus.check_failed.connect(self._on_check_failed)
+        bus.download_progress.connect(self._on_download_progress)
+        bus.download_done.connect(self._on_download_done)
+        bus.download_failed.connect(self._on_download_failed)
+
+    def _check_for_updates(self, manual: bool) -> None:
+        if self._update_busy:
+            if manual:
+                self.status_bar.showMessage("An update check or download is already running.")
+            return
+        self._update_busy = True
+        if manual:
+            self.status_bar.showMessage("Checking for updates...")
+        bus = self._update_bus
+
+        def worker() -> None:
+            try:
+                release = fetch_latest_release(__version__)
+            except Exception as exc:
+                bus.check_failed.emit(str(exc), manual)
+                return
+            if release is not None and is_update_available(__version__, release):
+                bus.check_done.emit(release, manual)
+            else:
+                bus.check_done.emit(None, manual)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_check_done(self, release: object, manual: bool) -> None:
+        self._update_busy = False
+        if release is None:
+            self.status_bar.showMessage(f"AriaWin v{__version__} is up to date.")
+            if manual:
+                QMessageBox.information(self, "No updates", f"AriaWin v{__version__} is the latest version.")
+            return
+        self._prompt_update(release)
+
+    def _on_check_failed(self, message: str, manual: bool) -> None:
+        self._update_busy = False
+        if manual:
+            QMessageBox.warning(self, "Update check failed", message)
+        else:
+            self.status_bar.showMessage("Update check failed. Will retry on next start.")
+
+    def _prompt_update(self, release: ReleaseInfo) -> None:
+        if not is_frozen():
+            QMessageBox.information(
+                self,
+                "Update available",
+                f"AriaWin v{release.version} is available. Automatic install works only in the packaged app.\n\n"
+                f"https://github.com/BorgorNinja/AriaWin/releases/tag/{release.tag_name}",
+            )
+            return
+        answer = QMessageBox.question(
+            self,
+            "Update available",
+            f"AriaWin v{release.version} is available (you have v{__version__}).\n\n"
+            "Download and install it now? Active transfers will be stopped and AriaWin will close.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            self.status_bar.showMessage(f"Update v{release.version} available.")
+            return
+        self._start_update_download(release)
+
+    def _start_update_download(self, release: ReleaseInfo) -> None:
+        self._update_busy = True
+        self.status_bar.showMessage(f"Downloading AriaWin v{release.version}...")
+        bus = self._update_bus
+        dest = Path(tempfile.gettempdir()) / "AriaWinUpdate"
+
+        def progress(done: int, total: int) -> None:
+            bus.download_progress.emit(done, total)
+
+        def worker() -> None:
+            try:
+                installer = download_installer(release, dest, progress)
+            except Exception as exc:
+                bus.download_failed.emit(str(exc))
+                return
+            bus.download_done.emit(str(installer))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_download_progress(self, done: int, total: int) -> None:
+        if total > 0:
+            self.status_bar.showMessage(f"Downloading update: {done / 1e6:.1f} / {total / 1e6:.1f} MB")
+        else:
+            self.status_bar.showMessage(f"Downloading update: {done / 1e6:.1f} MB")
+
+    def _on_download_done(self, installer_path: str) -> None:
+        self._update_busy = False
+        try:
+            launch_installer(Path(installer_path))
+        except OSError as exc:
+            QMessageBox.warning(self, "Update failed", f"Could not start the installer: {exc}")
+            return
+        self.close()
+
+    def _on_download_failed(self, message: str) -> None:
+        self._update_busy = False
+        self.status_bar.showMessage("Update download failed.")
+        QMessageBox.warning(self, "Update failed", message)
 
     def closeEvent(self, event: Any) -> None:
         self._refresh_timer.stop()
